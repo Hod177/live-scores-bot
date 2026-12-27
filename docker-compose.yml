@@ -1,0 +1,11 @@
+services:
+  live-scores-bot:
+    build: .
+    container_name: live-scores-bot
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      - PYTHONUNBUFFERED=1
+    volumes:
+      - ./data:/data
