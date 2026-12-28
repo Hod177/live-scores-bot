@@ -1,11 +1,9 @@
 #!/usr/bin/env python3
 """
-Live Scores Bot — Premier League → Telegram
-
-Runs anywhere: Railway, Render, Fly, VPS, or your PC.
-Only needs Python 3.10+, requests, and env vars.
+Live Scores Bot → Telegram (multi-league)
 
 Posts: kick-off, score changes, HT, second half, FT.
+Env LEAGUE_IDS=39,140,2  (or single LEAGUE_ID=39)
 """
 
 from __future__ import annotations
@@ -20,29 +18,26 @@ from typing import Any
 
 import requests
 
-# ==================== CONFIG ====================
 KICKOFF_API_KEY = os.getenv("KICKOFF_API_KEY", "").strip()
 TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
 TELEGRAM_CHANNELS = [
-    ch.strip()
-    for ch in os.getenv("TELEGRAM_CHANNELS", "").split(",")
-    if ch.strip()
+    ch.strip() for ch in os.getenv("TELEGRAM_CHANNELS", "").split(",") if ch.strip()
 ]
-LEAGUE_ID = os.getenv("LEAGUE_ID", "39").strip()
+
+_raw = os.getenv("LEAGUE_IDS") or os.getenv("LEAGUE_ID") or "39"
+LEAGUE_IDS = [x.strip() for x in _raw.split(",") if x.strip()]
+
 CHECK_INTERVAL = max(15, int(os.getenv("CHECK_INTERVAL", "45")))
-# Prefer writable dir: Railway/Render often have ephemeral /app; /tmp always works
-_default_state = os.getenv("STATE_FILE") or str(Path("/tmp") / "scores_state.json")
 if os.getenv("STATE_FILE"):
     STATE_FILE = os.getenv("STATE_FILE", "scores_state.json")
 else:
-    # try local dir first, fall back to /tmp
     local = Path("scores_state.json")
     try:
-        local.write_text("{}") if not local.exists() else None
+        if not local.exists():
+            local.write_text("{}")
         STATE_FILE = str(local.resolve())
     except OSError:
-        STATE_FILE = _default_state
-# ================================================
+        STATE_FILE = "/tmp/scores_state.json"
 
 
 def utc_now() -> str:
@@ -59,7 +54,7 @@ def load_state() -> dict[str, Any]:
             data.setdefault("fixtures", {})
             return data
     except (OSError, json.JSONDecodeError, TypeError) as e:
-        print(f"[{utc_now()}] Warning: could not load state: {e}")
+        print(f"[{utc_now()}] Warning: state load: {e}")
     return {"fixtures": {}}
 
 
@@ -67,7 +62,7 @@ def save_state(state: dict[str, Any]) -> None:
     try:
         Path(STATE_FILE).write_text(json.dumps(state), encoding="utf-8")
     except OSError as e:
-        print(f"[{utc_now()}] Warning: could not save state: {e}")
+        print(f"[{utc_now()}] Warning: state save: {e}")
 
 
 def telegram_post(
@@ -83,9 +78,7 @@ def telegram_post(
                 return True, data
             last_error = data.get("description") or r.text
             if r.status_code == 429:
-                retry_after = int(r.headers.get("Retry-After", 5))
-                print(f"[{utc_now()}] Telegram rate limit, sleep {retry_after}s")
-                time.sleep(retry_after)
+                time.sleep(int(r.headers.get("Retry-After", 5)))
                 continue
             if 400 <= r.status_code < 500 and r.status_code != 429:
                 break
@@ -107,10 +100,7 @@ def send_message(text: str) -> None:
                 "disable_web_page_preview": True,
             },
         )
-        if ok:
-            print(f"[{utc_now()}] ✅ Sent to {channel}")
-        else:
-            print(f"[{utc_now()}] ❌ Failed {channel}: {result}")
+        print(f"[{utc_now()}] {'✅' if ok else '❌'} {channel} {'' if ok else result}")
 
 
 def kickoff_get(path: str, params: dict[str, Any] | None = None) -> dict[str, Any] | None:
@@ -122,9 +112,7 @@ def kickoff_get(path: str, params: dict[str, Any] | None = None) -> dict[str, An
             timeout=25,
         )
         if r.status_code == 429:
-            retry = int(r.headers.get("Retry-After", 60))
-            print(f"[{utc_now()}] KickoffAPI rate limit, sleep {retry}s")
-            time.sleep(retry)
+            time.sleep(int(r.headers.get("Retry-After", 60)))
             return None
         r.raise_for_status()
         return r.json()
@@ -144,6 +132,11 @@ def snapshot(fx: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def competition_label(fx: dict[str, Any]) -> str:
+    lg = fx.get("league") or {}
+    return str(lg.get("name") or "Football")
+
+
 def format_scoreline(
     home: str, away: str, hs: Any, aws: Any, short: str, elapsed: Any
 ) -> str:
@@ -161,28 +154,27 @@ def format_scoreline(
 
 
 def process_live(state: dict[str, Any]) -> dict[str, Any]:
-    data = kickoff_get(
-        "/api/v2/fixtures",
-        {"live": "all", "league": LEAGUE_ID, "limit": 50},
-    )
     today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
-    today_data = kickoff_get(
-        "/api/v2/fixtures",
-        {"league": LEAGUE_ID, "date": today, "limit": 40},
-    )
-
     by_id: dict[str, dict[str, Any]] = {}
-    for fx in (today_data or {}).get("data") or []:
-        fid = str(fx.get("id") or "")
-        if fid:
-            by_id[fid] = fx
-    for fx in (data or {}).get("data") or []:
-        fid = str(fx.get("id") or "")
-        if fid:
-            by_id[fid] = fx
+
+    for league in LEAGUE_IDS:
+        live = kickoff_get(
+            "/api/v2/fixtures", {"live": "all", "league": league, "limit": 50}
+        )
+        day = kickoff_get(
+            "/api/v2/fixtures", {"league": league, "date": today, "limit": 40}
+        )
+        for fx in (day or {}).get("data") or []:
+            fid = str(fx.get("id") or "")
+            if fid:
+                by_id[fid] = fx
+        for fx in (live or {}).get("data") or []:
+            fid = str(fx.get("id") or "")
+            if fid:
+                by_id[fid] = fx
 
     if not by_id:
-        print(f"[{utc_now()}] No PL fixtures today / live")
+        print(f"[{utc_now()}] No fixtures today / live for {LEAGUE_IDS}")
         return state
 
     print(f"[{utc_now()}] Tracking {len(by_id)} fixture(s)")
@@ -191,6 +183,7 @@ def process_live(state: dict[str, Any]) -> dict[str, Any]:
     for fid, fx in by_id.items():
         home = (fx.get("home") or {}).get("name") or "Home"
         away = (fx.get("away") or {}).get("name") or "Away"
+        label = competition_label(fx)
         snap = snapshot(fx)
         prev = stored.get(fid) or {}
 
@@ -203,7 +196,7 @@ def process_live(state: dict[str, Any]) -> dict[str, Any]:
 
         if short == "1H" and prev_short in ("", "NS", "TBD", "PST"):
             if not prev.get("ko_sent"):
-                send_message(f"🟢 <b>KICK-OFF</b> · Premier League\n\n{line}")
+                send_message(f"🟢 <b>KICK-OFF</b> · {label}\n\n{line}")
                 snap["ko_sent"] = True
                 time.sleep(0.8)
 
@@ -211,29 +204,27 @@ def process_live(state: dict[str, Any]) -> dict[str, Any]:
             if (hs, aws) != (prev_hs, prev_aws) and (
                 prev_hs is not None or prev_aws is not None
             ):
-                send_message(
-                    f"⚽ <b>GOAL / SCORE UPDATE</b> · Premier League\n\n{line}"
-                )
+                send_message(f"⚽ <b>GOAL / SCORE UPDATE</b> · {label}\n\n{line}")
                 time.sleep(0.8)
 
         if short == "HT" and prev_short != "HT":
-            send_message(f"⏸ <b>HALF-TIME</b> · Premier League\n\n{line}")
+            send_message(f"⏸ <b>HALF-TIME</b> · {label}\n\n{line}")
             time.sleep(0.8)
 
         if short == "2H" and prev_short == "HT":
-            send_message(f"▶️ <b>SECOND HALF</b> · Premier League\n\n{line}")
+            send_message(f"▶️ <b>SECOND HALF</b> · {label}\n\n{line}")
             time.sleep(0.8)
 
         if short in ("FT", "AET", "PEN") and prev_short not in ("FT", "AET", "PEN"):
-            send_message(f"🏁 <b>FULL-TIME</b> · Premier League\n\n{line}")
+            send_message(f"🏁 <b>FULL-TIME</b> · {label}\n\n{line}")
             time.sleep(0.8)
 
         if prev.get("ko_sent") or snap.get("ko_sent"):
             snap["ko_sent"] = True
         stored[fid] = snap
 
-    if len(stored) > 80:
-        for k in list(stored.keys())[:-80]:
+    if len(stored) > 120:
+        for k in list(stored.keys())[:-120]:
             del stored[k]
 
     save_state(state)
@@ -242,10 +233,8 @@ def process_live(state: dict[str, Any]) -> dict[str, Any]:
 
 def main() -> None:
     print("=" * 56)
-    print("📊 Live Scores Bot · Premier League")
-    print(f"Python {sys.version.split()[0]} · state={STATE_FILE}")
-    print("=" * 56)
-    print(f"League id: {LEAGUE_ID}")
+    print("📊 Live Scores Bot · multi-league")
+    print(f"Leagues: {LEAGUE_IDS}")
     print(f"Channels: {TELEGRAM_CHANNELS or '(none)'}")
     print(f"Poll every {CHECK_INTERVAL}s")
     print("=" * 56)
@@ -258,13 +247,11 @@ def main() -> None:
         sys.exit(1)
 
     state = load_state()
-    print(f"Loaded state for {len(state.get('fixtures', {}))} fixture(s)")
-
     while True:
         try:
             state = process_live(state)
         except Exception as e:
-            print(f"[{utc_now()}] Error in main loop: {e}")
+            print(f"[{utc_now()}] Error: {e}")
         time.sleep(CHECK_INTERVAL)
 
 
